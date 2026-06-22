@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { selectors } from "./selectors.js";
 import { config } from "./config.js";
 import { snap, attachCaptcha } from "./browser.js";
@@ -42,6 +44,67 @@ export async function goToVccCharge(page, account) {
     })
     .catch(() => {});
   await snap(page, "10-vcc-management");
+}
+
+/**
+ * Scrape every reservation row from the "Virtual cards to charge" table:
+ * reservation id (bn), the card-details URL, and the booking-table columns.
+ *
+ * @returns {Promise<Array<{reservationId:string, viewUrl:string,
+ *   chargeBefore:string, amount:string, cardholderName:string}>>}
+ */
+export async function scrapeChargeList(page) {
+  await page
+    .waitForSelector(selectors.vcc.tableRows, { timeout: 30000 })
+    .catch(() => {});
+
+  const rows = await page.$$eval(selectors.vcc.tableRows, (trs) =>
+    trs
+      .map((tr) => {
+        const cell = (heading) =>
+          tr.querySelector(`[data-heading="${heading}"]`)?.innerText.trim() ||
+          "";
+        const viewLink = tr.querySelector("a.pay-hub__view_cc_link");
+        const viewUrl = viewLink?.href || "";
+        let reservationId = "";
+        if (viewUrl) {
+          const m = viewUrl.match(/[?&;]bn=(\d+)/);
+          if (m) reservationId = m[1];
+        }
+        if (!reservationId) {
+          // fall back to the "Reservation info" cell text
+          reservationId = (cell("Reservation info").match(/\d{6,}/) || [""])[0];
+        }
+        return {
+          reservationId,
+          viewUrl,
+          chargeBefore: cell("Charge before"),
+          amount: cell("Amount"),
+          cardholderName: cell("Cardholder"),
+        };
+      })
+      .filter((r) => r.reservationId)
+  );
+
+  return rows;
+}
+
+/** Swap the bn= reservation id in a card-details URL (separator-agnostic). */
+export function buildCardUrl(templateUrl, bn) {
+  if (/[?&;]bn=\d+/.test(templateUrl)) {
+    return templateUrl.replace(/([?&;]bn=)\d+/, `$1${bn}`);
+  }
+  // No bn present — append with the same separator style as the URL uses.
+  const sep = templateUrl.includes(";") ? ";" : "&";
+  return `${templateUrl}${templateUrl.includes("?") ? sep : "?"}bn=${bn}`;
+}
+
+/** Randomized human-like pause between card lookups. */
+function humanDelay() {
+  const { vccMinDelayMs: lo, vccMaxDelayMs: hi } = config;
+  const ms = Math.floor(lo + Math.random() * Math.max(0, hi - lo));
+  log(`pausing ${(ms / 1000).toFixed(1)}s (human-like)`);
+  return sleep(ms);
 }
 
 /**
@@ -335,15 +398,34 @@ export async function extractCardDetails(cardPage) {
 }
 
 /**
- * Full VCC flow from a property/single home: open charge list → View card
- * details → re-auth → read the card (or report the bot-blocked failure).
+ * Harvest EVERY virtual card for a property.
+ *
+ * Strategy: open the charge list and scrape all reservation rows up front, open
+ * the first card (which establishes an authenticated card-details session +
+ * `ses` token), then walk the rest by swapping the `bn=` reservation id in the
+ * URL — re-running the auth/OTP gauntlet whenever booking demands it, with
+ * human-like pacing between each.
+ *
+ * @returns {Promise<{hotelId:string, reservations:Array, cards:Array}>}
  */
 export async function runVccFlow(page, browser, account, fetchOtp) {
   await goToVccCharge(page, account);
-  const { cardPage, reservationId } = await clickViewCardDetails(page, browser);
+
+  const hotelId =
+    new URL(page.url()).searchParams.get("hotel_id") || account.bookingId;
+
+  // 1) Scrape & remember every reservation in the charge table.
+  const reservations = await scrapeChargeList(page);
+  log(`found ${reservations.length} reservation(s) to charge`);
+  persistReservations(hotelId, reservations);
+  if (!reservations.length) {
+    return { hotelId, reservations, cards: [] };
+  }
+
+  // 2) Open the first card to establish the authenticated card session.
+  const { cardPage } = await clickViewCardDetails(page, browser);
   await snap(cardPage, "11-card-reauth-start");
 
-  // The card-details tab is a separate page — give it its own live-watch URL.
   const { captcha, getLiveURL } = await attachCaptcha(cardPage);
   const liveURL = await getLiveURL();
   if (liveURL) {
@@ -351,12 +433,66 @@ export async function runVccFlow(page, browser, account, fetchOtp) {
     console.log("   " + liveURL + "\n");
   }
 
-  const reached = await reAuthOnCardPage(cardPage, captcha, account, fetchOtp);
-  if (!reached) {
-    await snap(cardPage, "12-reauth-incomplete");
+  const limit = config.vccMaxCards > 0 ? config.vccMaxCards : reservations.length;
+  const cards = [];
+
+  for (let i = 0; i < Math.min(limit, reservations.length); i++) {
+    const res = reservations[i];
+    log(`\n=== card ${i + 1}/${reservations.length} — reservation ${res.reservationId} ===`);
+
+    if (i > 0) {
+      await humanDelay();
+      // Switch reservations by swapping bn= in the (now-authenticated) URL.
+      const nextUrl = buildCardUrl(cardPage.url(), res.reservationId);
+      log("navigating to", nextUrl);
+      await cardPage
+        .goto(nextUrl, { waitUntil: "domcontentloaded", timeout: 90000 })
+        .catch((e) => log("nav warning:", e.message));
+    }
+
+    // Re-auth if booking asks (no-op if it goes straight to the card).
+    const reached = await reAuthOnCardPage(cardPage, captcha, account, fetchOtp);
+    if (!reached) await snap(cardPage, `12-reauth-incomplete-${res.reservationId}`);
+
+    const outcome = await extractCardDetails(cardPage);
+    const row = {
+      ...(outcome.card || {}), // cardType, cardNumber, cvc, expiration, holder, availableBalance
+      hotelId,
+      reservationId: res.reservationId, // authoritative (from the table)
+      success: outcome.success,
+      amount: res.amount,
+      chargeBefore: res.chargeBefore,
+      cardholderName: res.cardholderName,
+      message: outcome.success ? "" : outcome.message,
+      fetchedAt: new Date().toISOString(),
+    };
+    cards.push(row);
+
+    if (outcome.success) {
+      console.log(`💳 ✅ ${res.reservationId}: ${outcome.card.cardNumber}`);
+    } else {
+      console.log(`💳 ❌ ${res.reservationId}: not available (bot-blocked?)`);
+    }
   }
 
-  const outcome = await extractCardDetails(cardPage);
-  outcome.reservationId = reservationId;
-  return outcome;
+  return { hotelId, reservations, cards };
+}
+
+/** Persist the scraped reservation ids so a run can be resumed/inspected. */
+function persistReservations(hotelId, reservations) {
+  try {
+    fs.mkdirSync(config.tokensDir, { recursive: true });
+    const file = path.join(config.tokensDir, `reservations-${hotelId}.json`);
+    fs.writeFileSync(
+      file,
+      JSON.stringify(
+        { hotelId, savedAt: new Date().toISOString(), reservations },
+        null,
+        2
+      )
+    );
+    log("saved reservation list →", file);
+  } catch (e) {
+    log("could not persist reservations:", e.message);
+  }
 }

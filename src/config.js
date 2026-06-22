@@ -46,6 +46,13 @@ export const config = {
   keepAliveMs: Number(process.env.KEEPALIVE_MS || 5 * 60 * 1000),
   // How long the watch (liveURL) stream stays open (ms).
   liveUrlMs: Number(process.env.LIVE_URL_MS || 10 * 60 * 1000),
+
+  // VCC harvesting: human-like pacing between card lookups (ms range) and the
+  // Excel output file.
+  vccMinDelayMs: Number(process.env.VCC_MIN_DELAY_MS || 5000),
+  vccMaxDelayMs: Number(process.env.VCC_MAX_DELAY_MS || 12000),
+  vccMaxCards: Number(process.env.VCC_MAX_CARDS || 0), // 0 = no limit
+  vccOutputPath: path.join(__root, "vcc_output.xlsx"),
 };
 
 /**

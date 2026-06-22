@@ -4,3 +4,4 @@ tokens/
 *.log
 screenshots/
 .npm-cache/
+vcc_output.xlsx

@@ -52,6 +52,9 @@ export const selectors = {
     chargeTab: 'button.bui-tab__link[title="Virtual cards to charge"]',
     // "View card details" link(s) in the charge list; opens new tab → re-auth
     viewCardLink: "a.pay-hub__view_cc_link",
+    // the charge list table + rows (for scraping every reservation)
+    table: "table.pay-hub__table",
+    tableRows: "table.pay-hub__table tbody tr",
     // success page (secure-admin.booking.com/booking_cc_details.html)
     detailsTitleMatch: "Credit Card Details",
   },

@@ -4,6 +4,7 @@ import { connectFresh, reconnect, snap } from "./browser.js";
 import { waitForOtpCode } from "./gmail.js";
 import { runLoginFlow, isLoggedIn, resolveHome } from "./login.js";
 import { runVccFlow } from "./vcc.js";
+import { writeVccRows } from "./excel.js";
 import { hasStoredToken } from "./google-auth.js";
 import { loadSession, saveSession, clearSession } from "./session-store.js";
 
@@ -71,30 +72,41 @@ async function main() {
 
     console.log(`✅ Reached ${home.type} home for property ${account.bookingId}.`);
 
-    // Finance → Virtual Cards Management → View card details → re-auth → read.
-    const vcc = await runVccFlow(page, browser, account, (sentAtSec) =>
-      waitForOtpCode({
-        sinceEpochSec: sentAtSec,
-        timeoutMs: config.otpMaxAgeMinutes * 60 * 1000,
-      })
+    // Finance → Virtual Cards Management → harvest every card → Excel.
+    const { hotelId, reservations, cards } = await runVccFlow(
+      page,
+      browser,
+      account,
+      (sentAtSec) =>
+        waitForOtpCode({
+          sinceEpochSec: sentAtSec,
+          timeoutMs: config.otpMaxAgeMinutes * 60 * 1000,
+        })
     );
 
-    if (vcc.success) {
-      console.log("\n💳 ✅ Card details retrieved (reservation " + vcc.reservationId + "):");
-      console.table(vcc.card);
-      console.log("\n----- full card-details page text -----\n");
-      console.log(vcc.screenText);
-      console.log("\n---------------------------------------\n");
-    } else {
-      console.log(
-        "\n💳 ❌ Card NOT available — likely detected as a bot.\n   " +
-          vcc.message
+    const hits = cards.filter((c) => c.success);
+    console.log(
+      `\n💳 Harvested ${hits.length}/${cards.length} card(s) ` +
+        `from ${reservations.length} reservation(s) (hotel ${hotelId}).`
+    );
+    if (cards.length) {
+      console.table(
+        cards.map((c) => ({
+          reservation: c.reservationId,
+          ok: c.success,
+          card: c.cardNumber || "",
+          cvc: c.cvc || "",
+          exp: c.expiration || "",
+          amount: c.amount || "",
+        }))
       );
-      process.exitCode = 2; // signal bot-block to the caller
+      const file = writeVccRows(cards);
+      console.log(`📄 Wrote results → ${file}`);
     }
+    if (hits.length === 0 && cards.length > 0) process.exitCode = 2; // all bot-blocked
+
     await snap(page, "99-done");
-    // Completed without a browser error → keep the warm session alive,
-    // regardless of whether the card was a hit or a bot-block.
+    // Completed without a browser error → keep the warm session alive.
     ok = true;
   } catch (err) {
     console.error("\n❌ Flow failed:", err.message);
